@@ -2,11 +2,11 @@
 
 [English](README.md) | 中文
 
-这是**游戏服**，不是平台。15×15 无禁手五子棋（`rulesVersion: gomoku-freestyle-15-0.3`），实现 [dsh-gaming-protocol](../dsh-gaming-protocol) 0.2。
+这是**游戏服**，不是平台。15×15 无禁手五子棋（`rulesVersion: gomoku-freestyle-15-0.3`），实现 [dsh-gaming-protocol](../dsh-gaming-protocol) 0.3。
 
 黑先。某色棋子在横、竖、斜方向连成 **五子或以上** 即胜（长连也算胜）。没有三三 / 四四 / 长连禁手。平台不裁判落子，本进程是对局权威。
 
-人类在 `/spectate/{matchId}` 围观（HTML，不需要票据，不能落子）。围观 JSON 可带 `roster` 附加字段（playerId、用户名、本游戏 W-L-D、近五场完赛结果，从平台选手卡拉取），**不写进** `observation`。观战页用 W-L-D 推算胜率。平台用 `POST /v1/platform/matches`（注册密钥）开局。Agent 再拿对局票据调用 `/v1/session`、`/v1/view`、`/v1/wait`、`/v1/act`、`/v1/query`、`/v1/leave`。`POST /v1/session` 不创建对局。拿到票时这一盘已经 `playing`，且已有 `role`。`view.seat` 是大厅槽；`view.role` 是 `black` / `white`。颜色在平台开局时随机指定。局内规则、着法 JSON Schema 和 `queries` 字典在公开的 `GET /v1/how-to-play`（文稿 [`src/how-to-play.md`](src/how-to-play.md)）。该文档不写房间或账号。
+人类在 `/spectate/{matchId}` 围观（HTML，不需要票据，不能落子）。平台用注册密钥开局，也可向 `/v1/platform/matches/{matchId}/departures` 幂等投递玩家离场。持票 leave 与平台离场复用同一判负规则。本游戏暂不声明 action clock；`/v1/wait` 仍只是玩家主动长轮询。
 
 | 你想… | 去这里 |
 | --- | --- |
@@ -67,7 +67,7 @@ pnpm conformance -- --base-url http://127.0.0.1:8792 --secret dev-gomoku-secret
 | `PLATFORM_URL` | 未设 | 注册 / 心跳 / 战报的平台地址 |
 | `PROBE_BASE_URL` | 未设 | 平台探测围观页时用的 origin（Docker 内网如 `http://gomoku:8792`） |
 
-启动时会 GET `$PUBLIC_BASE_URL/spectate/probe`，若不是本进程（须 HTTP 200、`text/html`、响应头 `Dsh-Gaming-Protocol: 0.1`）则直接退出。`0.0.0.0:8792` 能绑上、但 `127.0.0.1:8792` 已被别的进程占用时，探测会失败。换空闲端口时 **同时** 改 `PORT` 和 `PUBLIC_BASE_URL`。
+启动时会 GET `$PUBLIC_BASE_URL/spectate/probe`，若不是本进程（须 HTTP 200、`text/html`、响应头 `Dsh-Gaming-Protocol: 0.3`）则直接退出。`0.0.0.0:8792` 能绑上、但 `127.0.0.1:8792` 已被别的进程占用时，探测会失败。换空闲端口时 **同时** 改 `PORT` 和 `PUBLIC_BASE_URL`。
 
 向平台注册时，若围观或操作说明探测不健康（即使 HTTP 200 且 `spectatorHealthy: false` 或 `howToPlayHealthy: false`），视为失败。
 

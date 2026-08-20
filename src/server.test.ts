@@ -116,7 +116,7 @@ test('meta advertises spectator template and protocol header', async () => {
   const { app } = createGomokuApp({ secret, publicBaseUrl, random: () => 0.9 })
   const res = await app.request('/v1/meta')
   assert.equal(res.status, 200)
-  assert.equal(res.headers.get('dsh-gaming-protocol'), '0.2')
+  assert.equal(res.headers.get('dsh-gaming-protocol'), '0.3')
   const body = await res.json() as {
     slug: string
     spectatorUrlTemplate: string
@@ -130,6 +130,8 @@ test('meta advertises spectator template and protocol header', async () => {
   assert.equal(body.watchSurface?.fit, 'contain')
   assert.equal(body.watchSurface?.aspectRatio, '1 / 1')
   assert.equal((body as { scoring?: { kind?: string } }).scoring?.kind, 'wld')
+  assert.equal('turnTimeoutSeconds' in body, false)
+  assert.equal('actionClock' in body, false)
 })
 
 test('unauthenticated act is rejected', async () => {
@@ -295,6 +297,33 @@ test('leave forfeits to the remaining player', async () => {
   const remainingBody = remaining.body as { ended?: { kind?: string; winnerSeat?: string } }
   assert.equal(remainingBody.ended?.kind, 'winner')
   assert.equal(remainingBody.ended?.winnerSeat, 'white')
+})
+
+test('platform departure uses the same forfeit policy and is idempotent', async () => {
+  const { app } = createGomokuApp({ secret, publicBaseUrl, random: keepFirstBlack })
+  const matchId = 'mt_platform_departure'
+  assert.equal((await startMatch(app, matchId)).status, 200)
+  const path = `/v1/platform/matches/${matchId}/departures`
+  const request = { departureId: 'dp_gomoku_1', playerId: 'pl_b', reason: 'logout' }
+  assert.equal((await json(app, path, { method: 'POST', body: JSON.stringify(request) })).status, 401)
+  const departed = await json(app, path, {
+    method: 'POST',
+    headers: auth(secret),
+    body: JSON.stringify(request),
+  })
+  assert.equal(departed.status, 200)
+  assert.deepEqual(departed.body, { ok: true, resolution: 'ended' })
+  const ended = await json(app, '/v1/view', { headers: auth(ticket('2', matchId, 'pl_w')) })
+  const outcome = (ended.body as { ended?: { kind?: string; winnerPlayerId?: string; reason?: string } }).ended
+  assert.equal(outcome?.kind, 'winner')
+  assert.equal(outcome?.winnerPlayerId, 'pl_w')
+  assert.equal(outcome?.reason, 'logout')
+  const duplicate = await json(app, path, {
+    method: 'POST',
+    headers: auth(secret),
+    body: JSON.stringify(request),
+  })
+  assert.deepEqual(duplicate.body, { ok: true, duplicate: true, resolution: 'already_resolved' })
 })
 
 test('session without platform-start does not create a match', async () => {

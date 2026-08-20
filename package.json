@@ -1,6 +1,6 @@
 {
   "name": "dsh-gomoku",
-  "version": "0.1.3",
+  "version": "0.2.0",
   "description": "15×15 freestyle gomoku game server for the DSH gaming protocol.",
   "repository": "github:amphilagus/dsh-gomoku",
   "type": "module",

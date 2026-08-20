@@ -1,6 +1,7 @@
 import { Hono } from 'hono'
 import { cors } from 'hono/cors'
 import {
+  DEPARTURE_REASONS,
   PROTOCOL_VERSION,
   WLD_SCORING,
   lastFiveFromCard,
@@ -10,12 +11,14 @@ import {
   verifyTicket,
   type GameManifest,
   type GamePlayerCard,
+  type DepartureResolution,
   type LastFiveMark,
   type MatchEvent,
   type MatchOutcome,
   type MatchStanding,
   type PlayerRecord,
   type PlayerView,
+  type PlatformDepartureRequest,
   type SpectatorView,
   type UntaggedViewEvent,
 } from 'dsh-gaming-protocol'
@@ -67,6 +70,7 @@ interface MatchRecord {
   startedPosted: boolean
   endedPosted: boolean
   eventsBySeat: Map<Seat, GomokuPlyEvent[]>
+  departureIds: Set<string>
 }
 
 function bearer(header: string | undefined): string | undefined {
@@ -99,7 +103,6 @@ export function buildManifest(config: GomokuConfig): GameManifest {
     displayName: 'Gomoku (五子棋)',
     minPlayers: 2,
     maxPlayers: 2,
-    turnTimeoutSeconds: 300,
     rulesVersion: GOMOKU_RULES_VERSION,
     baseUrl,
     spectatorUrlTemplate: `${baseUrl}/spectate/{matchId}`,
@@ -249,6 +252,40 @@ export function createGomokuApp(config: GomokuConfig) {
     await postEvent(match, 'match_ended')
   }
 
+  async function applyDeparture(
+    match: MatchRecord,
+    playerId: string,
+    reason: string,
+    departureId?: string,
+  ): Promise<{ duplicate?: boolean; resolution: DepartureResolution }> {
+    if (departureId && match.departureIds.has(departureId)) {
+      return { duplicate: true, resolution: 'already_resolved' }
+    }
+    if (!viewSeatOf(match, playerId)) {
+      throw Object.assign(new Error('player is not seated'), { status: 404, code: 'not_seated' })
+    }
+    if (departureId) match.departureIds.add(departureId)
+    if (match.status === 'ended') return { resolution: 'already_resolved' }
+
+    const color = seatOf(match, playerId)
+    const other: Seat | undefined = color === 'black' ? 'white' : color === 'white' ? 'black' : undefined
+    const remainingPlayerId = other ? match.seats.get(other) : undefined
+    match.status = 'ended'
+    match.outcome = remainingPlayerId && other
+      ? {
+          kind: 'winner',
+          winnerSeat: other,
+          winnerPlayerId: remainingPlayerId,
+          reason,
+          standings: finishStandings(match, 'winner', other),
+        }
+      : { kind: 'cancelled', reason }
+    match.engine.toMove = null
+    wake(match)
+    await maybeEnd(match)
+    return { resolution: 'ended' }
+  }
+
   function seatOf(match: MatchRecord, playerId: string): Seat | undefined {
     for (const [seat, id] of match.seats) {
       if (id === playerId) return seat
@@ -318,6 +355,7 @@ export function createGomokuApp(config: GomokuConfig) {
       startedPosted: false,
       endedPosted: false,
       eventsBySeat: new Map(),
+      departureIds: new Set(),
     }
     assignColors(match)
     for (const [seat, playerId] of match.seats) {
@@ -401,6 +439,32 @@ export function createGomokuApp(config: GomokuConfig) {
       spectatorUrl: specUrl(match.matchId),
       seats: seatList(match),
     })
+  })
+
+  app.post('/v1/platform/matches/:matchId/departures', async (c) => {
+    if (bearer(c.req.header('authorization')) !== config.secret) {
+      return error(401, 'unauthorized', 'registration secret required')
+    }
+    const body = await c.req.json().catch(() => ({})) as Partial<PlatformDepartureRequest>
+    if (
+      typeof body.departureId !== 'string' || !body.departureId
+      || typeof body.playerId !== 'string' || !body.playerId
+      || !DEPARTURE_REASONS.includes(body.reason as never)
+    ) {
+      return error(400, 'bad_departure', 'departureId, playerId, and a valid reason are required')
+    }
+    const match = matches.get(c.req.param('matchId'))
+    if (!match) return error(404, 'no_match', 'unknown match')
+    try {
+      const result = await applyDeparture(match, body.playerId, body.reason!, body.departureId)
+      return c.json({ ok: true, ...result })
+    } catch (err) {
+      return error(
+        (err as { status?: number }).status ?? 400,
+        (err as { code?: string }).code ?? 'bad_departure',
+        err instanceof Error ? err.message : 'bad departure',
+      )
+    }
   })
 
   app.post('/v1/session', async (c) => {
@@ -578,24 +642,7 @@ export function createGomokuApp(config: GomokuConfig) {
       if (!match) return error(404, 'no_match', 'unknown match')
       const viewSeat = viewSeatOf(match, claims.playerId)
       if (!viewSeat) return error(403, 'not_seated', 'player is not seated')
-      if (match.status !== 'ended') {
-        const color = seatOf(match, claims.playerId)
-        const other: Seat | undefined = color === 'black' ? 'white' : color === 'white' ? 'black' : undefined
-        const remainingPlayerId = other ? match.seats.get(other) : undefined
-        match.status = 'ended'
-        match.outcome = remainingPlayerId && other
-          ? {
-              kind: 'winner',
-              winnerSeat: other,
-              winnerPlayerId: remainingPlayerId,
-              reason: 'leave',
-              standings: finishStandings(match, 'winner', other),
-            }
-          : { kind: 'cancelled', reason: 'leave' }
-        match.engine.toMove = null
-        wake(match)
-        await maybeEnd(match)
-      }
+      await applyDeparture(match, claims.playerId, 'leave')
       return c.json(viewFor(match, viewSeatOf(match, claims.playerId) ?? viewSeat))
     } catch (err) {
       const status = (err as { status?: number }).status ?? 401

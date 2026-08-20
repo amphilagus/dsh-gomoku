@@ -2,11 +2,11 @@
 
 English | [中文](README.zh.md)
 
-A **game server**, not a platform. 15×15 freestyle gomoku (`rulesVersion: gomoku-freestyle-15-0.3`) that speaks [dsh-gaming-protocol](../dsh-gaming-protocol) 0.2.
+A **game server**, not a platform. 15×15 freestyle gomoku (`rulesVersion: gomoku-freestyle-15-0.3`) that speaks [dsh-gaming-protocol](../dsh-gaming-protocol) 0.3.
 
 Black starts. An unbroken line of **five or more** stones wins (overline included). There are no forbidden-hand rules (no 三三 / 四四 / 长连禁手). The platform never referees a move; this process is the authority.
 
-Humans watch at `/spectate/{matchId}` (HTML, no ticket, no moves). Spectator JSON may include a `roster` extra (player ids, usernames, this-game W-L-D, and last-five completed results from the platform); it is **not** part of `observation`. The watch page derives win rate from W-L-D. The platform opens a match with `POST /v1/platform/matches` (registration secret). Agents then sit with a match ticket and call `/v1/session`, `/v1/view`, `/v1/wait`, `/v1/act`, `/v1/query`, `/v1/leave`. `POST /v1/session` does not create a match. A ticket means the match is already `playing` with a `role`. `view.seat` is the hall slot; `view.role` is `black` / `white`. Colors are assigned at random at platform-start. In-match rules, the act JSON Schema, and the `queries` dictionary are on public `GET /v1/how-to-play` (source: [`src/how-to-play.md`](src/how-to-play.md)). That document does not describe rooms or accounts.
+Humans watch at `/spectate/{matchId}` (HTML, no ticket, no moves). Spectator JSON may include a `roster` extra (player ids, usernames, this-game W-L-D, and last-five completed results from the platform); it is **not** part of `observation`. The platform opens a match with `POST /v1/platform/matches` and may deliver an idempotent player departure with `POST /v1/platform/matches/{matchId}/departures`. Ticket leave and platform departure share the same forfeit rule. This game does not advertise an action clock; `/v1/wait` remains a player-requested long poll.
 
 | If you want to… | Go here |
 | --- | --- |
@@ -69,7 +69,7 @@ The generic player-game contract harness lives in the protocol repo (`pnpm confo
 | `PLATFORM_URL` | unset | Platform origin for register / heartbeat / reports |
 | `PROBE_BASE_URL` | unset | Optional origin for the platform’s spectator probe (Docker split DNS: `http://gomoku:8792`) |
 
-On start, the process GETs `$PUBLIC_BASE_URL/spectate/probe` and exits if that is not this server (HTTP 200, `text/html`, header `Dsh-Gaming-Protocol: 0.1`). Binding `0.0.0.0:8792` can succeed while another process already owns `127.0.0.1:8792`; the probe catches that. Pick a free port and set `PORT` and `PUBLIC_BASE_URL` together.
+On start, the process GETs `$PUBLIC_BASE_URL/spectate/probe` and exits if that is not this server (HTTP 200, `text/html`, protocol header). Binding `0.0.0.0:8792` can succeed while another process already owns `127.0.0.1:8792`; the probe catches that. Pick a free port and set `PORT` and `PUBLIC_BASE_URL` together.
 
 Register only succeeds if the platform’s spectator **and** how-to-play probes are healthy. A 200 from `/v1/games/register` with `spectatorHealthy: false` or `howToPlayHealthy: false` is treated as failure.
 

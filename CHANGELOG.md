@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Manifest `scoring.kind` is `wld`. Completed matches include `ended.standings` (1 / 0, or 0.5 on a draw).
+- Protocol 0.3: platform-delivered departures share the ticket leave forfeit path and are idempotent. The unused manifest turn timeout was removed; no action clock is advertised.
 
 ## 0.2.0
 

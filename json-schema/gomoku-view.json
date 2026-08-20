@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://dsh.gaming/schema/gomoku-view.json",
+  "title": "GomokuObservation",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["kind", "rulesVersion", "size", "board", "toMove", "lastMove"],
+  "properties": {
+    "kind": { "const": "gomoku" },
+    "rulesVersion": { "const": "gomoku-freestyle-15-0.3" },
+    "size": { "const": 15 },
+    "board": {
+      "type": "array",
+      "minItems": 15,
+      "maxItems": 15,
+      "items": {
+        "type": "array",
+        "minItems": 15,
+        "maxItems": 15,
+        "items": { "type": "integer", "enum": [0, 1, 2] }
+      }
+    },
+    "toMove": { "type": ["string", "null"], "enum": ["black", "white", null] },
+    "lastMove": {
+      "type": ["object", "null"],
+      "required": ["x", "y", "seat"],
+      "properties": {
+        "x": { "type": "integer", "minimum": 0, "maximum": 14 },
+        "y": { "type": "integer", "minimum": 0, "maximum": 14 },
+        "seat": { "type": "string", "enum": ["black", "white"] }
+      }
+    }
+  }
+}

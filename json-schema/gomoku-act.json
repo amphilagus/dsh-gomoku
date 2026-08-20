@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://dsh.gaming/schema/gomoku-act.json",
+  "title": "GomokuAct",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["type", "x", "y"],
+  "properties": {
+    "type": { "const": "place" },
+    "x": { "type": "integer", "minimum": 0, "maximum": 14 },
+    "y": { "type": "integer", "minimum": 0, "maximum": 14 }
+  }
+}

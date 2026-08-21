@@ -162,7 +162,7 @@ test('spectator HTML has no move controls', async () => {
   assert.ok(html.includes('lastFive'))
 })
 
-test('embed HTML is board-only with matching aspect meta', async () => {
+test('embed HTML includes compact player roles with matching aspect meta', async () => {
   const { app } = createGomokuApp({ secret, publicBaseUrl, random: () => 0.9 })
   const res = await app.request('/spectate/probe?embed=1', { headers: { accept: 'text/html' } })
   assert.equal(res.status, 200)
@@ -171,7 +171,11 @@ test('embed HTML is board-only with matching aspect meta', async () => {
   assert.ok(html.includes('1 / 1'))
   assert.equal(/<form[\s>]/i.test(html), false)
   assert.equal(html.includes('permalink'), false)
-  assert.equal(html.includes('player-black'), false)
+  assert.ok(html.includes('player-black'))
+  assert.ok(html.includes('player-white'))
+  assert.ok(html.includes('执黑 · BLACK'))
+  assert.ok(html.includes('执白 · WHITE'))
+  assert.ok(html.includes('aria-live="polite"'))
   assert.ok(html.includes('html, body { height: 100%'))
 })
 

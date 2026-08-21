@@ -44,10 +44,12 @@ function spectatorScript(matchId: string, gameBaseUrl: string, embed: boolean): 
     function renderPlayer(seat, data) {
       const card = document.getElementById('player-' + seat);
       if (!card) return;
+      const turn = card.querySelector('.turn');
       if (data.status === 'waiting') {
         card.classList.remove('to-move', 'winner');
         card.querySelector('.name').textContent = '未开局';
         card.querySelector('.pid').textContent = '—';
+        if (turn) turn.textContent = '等待';
         card.querySelector('.rate').textContent = '—';
         card.querySelector('.record').textContent = '暂无战绩';
         card.querySelector('.last5-label').textContent = '近五场 —';
@@ -59,8 +61,20 @@ function spectatorScript(matchId: string, gameBaseUrl: string, embed: boolean): 
       const won = data.ended && data.ended.kind === 'winner' && data.ended.winnerSeat === seat;
       card.classList.toggle('to-move', !!toMove);
       card.classList.toggle('winner', !!won);
-      card.querySelector('.name').textContent = r.username ? '@' + r.username : (r.playerId || '等待入座');
-      card.querySelector('.pid').textContent = r.playerId || '—';
+      const displayName = r.username ? '@' + r.username : (r.playerId || '等待入座');
+      card.querySelector('.name').textContent = displayName;
+      card.querySelector('.name').title = displayName;
+      card.querySelector('.pid').textContent = r.username ? r.playerId : (r.playerId ? '玩家 ID' : '—');
+      card.querySelector('.pid').title = r.playerId || '';
+      if (turn) {
+        turn.textContent = won
+          ? '胜方'
+          : toMove
+            ? '行棋中'
+            : data.status === 'ended'
+              ? (data.ended && data.ended.kind === 'draw' ? '和棋' : '已结束')
+              : '等待';
+      }
       card.querySelector('.rate').textContent = winRate(r);
       card.querySelector('.record').textContent = typeof r.wins === 'number'
         ? (r.wins + 'W-' + r.losses + 'L-' + r.draws + 'D')
@@ -75,8 +89,8 @@ function spectatorScript(matchId: string, gameBaseUrl: string, embed: boolean): 
     function render(data) {
       const obs = data.observation || {};
       const last = obs.lastMove;
-      const parts = [data.status || 'unknown'];
-      if (data.status === 'waiting') parts.push('未开局');
+      const statusLabel = { waiting: '等待开局', playing: '对局中', ended: '对局结束' };
+      const parts = [statusLabel[data.status] || '状态未知'];
       if (data.status === 'playing' && obs.toMove) {
         parts.push((obs.toMove === 'black' ? '黑方' : '白方') + '行棋');
       }
@@ -116,7 +130,7 @@ function spectatorScript(matchId: string, gameBaseUrl: string, embed: boolean): 
         if (!res.ok) throw new Error(String(res.status));
         render(await res.json());
       } catch {
-        document.getElementById('status').textContent = 'unavailable';
+        document.getElementById('status').textContent = '暂时无法获取对局';
       }
     }
     tick();
@@ -151,13 +165,94 @@ export function renderSpectatorHtml(
   <style>
     html, body { height: 100%; width: 100%; margin: 0; overflow: hidden; }
     body {
-      display: flex; flex-direction: column;
-      background: ${bg}; color: #1a1208;
+      display: grid;
+      grid-template-rows: auto auto minmax(0, 1fr);
+      background: #15130f; color: #f5efe3;
       font-family: ui-sans-serif, system-ui, sans-serif;
     }
+    .players {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      gap: clamp(0.3rem, 1.5vmin, 0.65rem);
+      padding: clamp(0.35rem, 1.5vmin, 0.65rem) clamp(0.4rem, 1.7vmin, 0.75rem) 0;
+    }
+    .card {
+      min-width: 0;
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr) auto;
+      align-items: center;
+      gap: clamp(0.3rem, 1.4vmin, 0.55rem);
+      padding: clamp(0.3rem, 1.3vmin, 0.55rem);
+      border: 1px solid #3a352c;
+      border-radius: clamp(0.35rem, 1.4vmin, 0.65rem);
+      background: #211e19;
+      box-sizing: border-box;
+    }
+    .piece {
+      width: clamp(1.35rem, 5.8vmin, 2.4rem);
+      height: clamp(1.35rem, 5.8vmin, 2.4rem);
+      border-radius: 50%;
+      box-sizing: border-box;
+      flex: none;
+    }
+    .card.black .piece {
+      background: radial-gradient(circle at 32% 28%, #555, #090909 65%);
+      box-shadow: 0 1px 3px #000;
+    }
+    .card.white .piece {
+      background: radial-gradient(circle at 32% 28%, #fff, #e8e0d0 70%);
+      border: 1px solid #6e6659;
+      box-shadow: 0 1px 3px #0008;
+    }
+    .identity { min-width: 0; }
+    .seat {
+      color: #aaa294;
+      font-size: clamp(0.52rem, 1.8vmin, 0.7rem);
+      font-weight: 700;
+      line-height: 1.1;
+      letter-spacing: 0.06em;
+    }
+    .name {
+      overflow: hidden;
+      color: #fffaf0;
+      font-size: clamp(0.68rem, 2.8vmin, 1rem);
+      font-weight: 700;
+      line-height: 1.25;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .pid {
+      overflow: hidden;
+      color: #81796d;
+      font: clamp(0.48rem, 1.55vmin, 0.62rem)/1.2 ui-monospace, SFMono-Regular, Menlo, monospace;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .turn {
+      padding: 0.18rem 0.35rem;
+      border-radius: 999px;
+      background: #302b24;
+      color: #aaa294;
+      font-size: clamp(0.5rem, 1.75vmin, 0.68rem);
+      font-weight: 700;
+      white-space: nowrap;
+    }
+    .card.to-move {
+      border-color: #d3a94e;
+      background: #292318;
+      box-shadow: inset 0 0 0 1px #d3a94e55;
+    }
+    .card.to-move .turn { background: #d3a94e; color: #231b0c; }
+    .card.winner { border-color: #68b987; }
+    .card.winner .turn { background: #276641; color: #e1fae9; }
+    .stats, .last5-label, .form { display: none; }
     #status {
-      flex: 0 0 auto; margin: 0; padding: 0.35rem 0.6rem;
-      font-size: 0.8rem; font-weight: 600; text-align: center;
+      margin: 0;
+      padding: clamp(0.2rem, 0.9vmin, 0.4rem) 0.6rem;
+      color: #bcb3a4;
+      font-size: clamp(0.58rem, 2vmin, 0.78rem);
+      font-weight: 600;
+      text-align: center;
     }
     .stage {
       flex: 1; min-height: 0; width: 100%;
@@ -217,7 +312,33 @@ export function renderSpectatorHtml(
   </style>
 </head>
 <body>
-  <p id="status">loading…</p>
+  <div class="players" id="players" aria-label="对局玩家">
+    <article class="card black" id="player-black" aria-label="执黑玩家">
+      <span class="piece" aria-hidden="true"></span>
+      <div class="identity">
+        <div class="seat">执黑 · BLACK</div>
+        <div class="name">等待入座</div>
+        <div class="pid">—</div>
+      </div>
+      <div class="turn">等待</div>
+      <div class="stats"><span class="rate">—</span><span class="record">暂无战绩</span></div>
+      <div class="last5-label">近五场 —</div>
+      <div class="form" aria-label="last five"></div>
+    </article>
+    <article class="card white" id="player-white" aria-label="执白玩家">
+      <span class="piece" aria-hidden="true"></span>
+      <div class="identity">
+        <div class="seat">执白 · WHITE</div>
+        <div class="name">等待入座</div>
+        <div class="pid">—</div>
+      </div>
+      <div class="turn">等待</div>
+      <div class="stats"><span class="rate">—</span><span class="record">暂无战绩</span></div>
+      <div class="last5-label">近五场 —</div>
+      <div class="form" aria-label="last five"></div>
+    </article>
+  </div>
+  <p id="status" aria-live="polite">正在载入对局…</p>
   <div class="stage"><div class="board-wrap"><div class="goban" id="board" role="img" aria-label="gomoku board"></div></div></div>
   ${script}
 </body>
@@ -259,6 +380,18 @@ export function renderSpectatorHtml(
     .seat { font-size: 0.72rem; letter-spacing: 0.04em; color: #aaa; text-transform: uppercase; }
     .name { font-size: 1.05rem; font-weight: 600; margin: 0.15rem 0 0.1rem; }
     .pid { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.72rem; color: #888; word-break: break-all; }
+    .turn {
+      display: inline-block;
+      margin-top: 0.45rem;
+      padding: 0.15rem 0.4rem;
+      border-radius: 999px;
+      background: #292929;
+      color: #aaa;
+      font-size: 0.72rem;
+      font-weight: 700;
+    }
+    .card.to-move .turn { background: #765d24; color: #fff1c6; }
+    .card.winner .turn { background: #245b3a; color: #dff7e8; }
     .stats { display: flex; gap: 0.65rem; align-items: baseline; margin: 0.45rem 0 0.2rem; font-size: 0.88rem; }
     .rate { font-size: 1.15rem; font-weight: 700; color: #e8c36a; }
     .record { color: #bbb; }
@@ -321,6 +454,7 @@ export function renderSpectatorHtml(
       <div class="seat">● 黑 Black</div>
       <div class="name">等待入座</div>
       <div class="pid">—</div>
+      <div class="turn">等待</div>
       <div class="stats"><span class="rate">—</span><span class="record">暂无战绩</span></div>
       <div class="last5-label">近五场 —</div>
       <div class="form" aria-label="last five"></div>
@@ -329,6 +463,7 @@ export function renderSpectatorHtml(
       <div class="seat">○ 白 White</div>
       <div class="name">等待入座</div>
       <div class="pid">—</div>
+      <div class="turn">等待</div>
       <div class="stats"><span class="rate">—</span><span class="record">暂无战绩</span></div>
       <div class="last5-label">近五场 —</div>
       <div class="form" aria-label="last five"></div>

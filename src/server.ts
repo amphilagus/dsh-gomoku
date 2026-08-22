@@ -1,5 +1,6 @@
 import { Hono } from 'hono'
 import { cors } from 'hono/cors'
+import { resolve } from 'node:path'
 import {
   DEPARTURE_REASONS,
   PROTOCOL_VERSION,
@@ -16,14 +17,28 @@ import {
   type MatchEvent,
   type MatchOutcome,
   type MatchStanding,
-  type PlayerRecord,
   type PlayerView,
   type PlatformDepartureRequest,
   type SpectatorView,
   type UntaggedViewEvent,
 } from 'dsh-gaming-protocol'
-import { createEngine, legalPlaces, place, type EngineState, type Seat } from './engine.ts'
+import {
+  colorOf,
+  createEngine,
+  legalPlaces,
+  place,
+  winningLinesAt,
+  type EngineState,
+  type Seat,
+} from './engine.ts'
 import { gomokuHowToPlay } from './how-to-play.ts'
+import {
+  GomokuPersistence,
+  type FinalSpectatorView,
+  type PersistedEndedMatch,
+  type PersistedRosterEntry,
+  type SignedMatchEvent,
+} from './persistence.ts'
 import { runGomokuQuery } from './queries.ts'
 import { GOMOKU_WATCH_SURFACE, renderSpectatorHtml } from './spectator-html.ts'
 import { plyThreatEvents, type GomokuPlyEvent } from './threats.ts'
@@ -34,22 +49,17 @@ export interface GomokuConfig {
   secret: string
   publicBaseUrl: string
   platformUrl?: string
+  /** Durable terminal-state directory. Defaults to ./data. */
+  dataDir?: string
+  /** Pending match_ended retry cadence. Set to 0 to disable the periodic retry (startup retry still runs). */
+  eventRetryIntervalMs?: number
   /** Return a value in [0, 1). Used to pick who is black. Defaults to Math.random. */
   random?: () => number
 }
 
 export type LastFiveResult = LastFiveMark
 
-interface RosterEntry {
-  seat: Seat
-  playerId: string
-  username?: string
-  record?: PlayerRecord
-  wins?: number
-  losses?: number
-  draws?: number
-  lastFive?: LastFiveResult[]
-}
+type RosterEntry = PersistedRosterEntry
 
 export { lastFiveFromCard }
 
@@ -57,6 +67,7 @@ interface MatchRecord {
   matchId: string
   gameId: string
   gameSlug: string
+  spectatorUrl: string
   engine: EngineState
   /** Ticket slot id → playerId. Filled at platform-start; not a piece color. */
   ticketSeats: Map<string, string>
@@ -69,6 +80,9 @@ interface MatchRecord {
   waiters: Array<() => void>
   startedPosted: boolean
   endedPosted: boolean
+  endedEvent?: SignedMatchEvent
+  finalSpectator?: FinalSpectatorView
+  ending?: Promise<boolean>
   eventsBySeat: Map<Seat, GomokuPlyEvent[]>
   departureIds: Set<string>
 }
@@ -114,10 +128,41 @@ export function buildManifest(config: GomokuConfig): GameManifest {
 
 export function createGomokuApp(config: GomokuConfig) {
   const matches = new Map<string, MatchRecord>()
+  const persistence = new GomokuPersistence(resolve(config.dataDir ?? 'data'), config.secret)
+  const deliveryInFlight = new Map<string, Promise<void>>()
   const manifest = () => buildManifest(config)
 
   function specUrl(matchId: string): string {
     return spectatorUrlFor(manifest().spectatorUrlTemplate, matchId)
+  }
+
+  function restoreMatch(record: PersistedEndedMatch): MatchRecord {
+    const state = record.finalState
+    return {
+      matchId: state.matchId,
+      gameId: state.gameId,
+      gameSlug: state.gameSlug,
+      spectatorUrl: state.spectatorUrl,
+      engine: state.engine,
+      ticketSeats: new Map(state.ticketSeats.map((row) => [row.seat, row.playerId])),
+      seats: new Map(state.roles.map((row) => [row.role, row.playerId])),
+      roster: new Map(state.roster.map((row) => [row.seat, row])),
+      status: 'ended',
+      outcome: state.outcome,
+      waiters: [],
+      startedPosted: true,
+      endedPosted: record.outbox.delivered,
+      endedEvent: record.outbox.event,
+      finalSpectator: record.spectator,
+      eventsBySeat: new Map(state.eventsBySeat.map((row) => [row.seat, row.events])),
+      departureIds: new Set(state.departureIds),
+    }
+  }
+
+  for (const record of persistence.loadAll()) {
+    const match = restoreMatch(record)
+    if (matches.has(match.matchId)) throw new Error(`duplicate persisted gomoku match ${match.matchId}`)
+    matches.set(match.matchId, match)
   }
 
   function viewFor(match: MatchRecord, slot: string): PlayerView {
@@ -132,7 +177,7 @@ export function createGomokuApp(config: GomokuConfig) {
       ...(role ? { role } : {}),
       status: match.status,
       yourTurn,
-      spectatorUrl: specUrl(match.matchId),
+      spectatorUrl: match.spectatorUrl,
       legalActions: yourTurn && color ? legalPlaces(match.engine) : [],
       observation: observation(match.engine),
       lastActionResult: match.lastError
@@ -197,24 +242,18 @@ export function createGomokuApp(config: GomokuConfig) {
     }
   }
 
-  async function postEvent(match: MatchRecord, kind: 'match_started' | 'match_ended') {
+  async function postStartedEvent(match: MatchRecord) {
     if (!config.platformUrl) return
-    if (kind === 'match_started' && match.startedPosted) return
-    if (kind === 'match_ended' && match.endedPosted) return
+    if (match.startedPosted) return
     const event: MatchEvent = {
-      kind,
+      kind: 'match_started',
       matchId: match.matchId,
       gameId: match.gameId,
       gameSlug: match.gameSlug,
       rulesVersion: GOMOKU_RULES_VERSION,
-      spectatorUrl: specUrl(match.matchId),
+      spectatorUrl: match.spectatorUrl,
       seats: seatList(match),
       occurredAt: new Date().toISOString(),
-    }
-    if (kind === 'match_ended' && match.outcome) {
-      event.outcome = match.outcome
-      event.plyCount = match.engine.plyCount
-      event.status = match.outcome.kind === 'cancelled' ? 'abandoned' : 'completed'
     }
     const signed = signEvent(config.secret, event)
     try {
@@ -227,29 +266,179 @@ export function createGomokuApp(config: GomokuConfig) {
         },
         body: JSON.stringify(signed),
       })
-      if (res.ok) {
-        if (kind === 'match_started') match.startedPosted = true
-        else match.endedPosted = true
+      if (res.status === 200) {
+        match.startedPosted = true
         return
       }
-      console.error(`gomoku postEvent ${kind} ${match.matchId} failed ${res.status} ${await res.text()}`)
+      console.error(`gomoku postEvent match_started ${match.matchId} failed ${res.status} ${await res.text()}`)
     } catch (err) {
-      console.error(`gomoku postEvent ${kind} ${match.matchId}`, err)
+      console.error(`gomoku postEvent match_started ${match.matchId}`, err)
     }
+  }
+
+  function deliverEndedEvent(match: MatchRecord): Promise<void> {
+    if (!config.platformUrl || match.endedPosted || !match.endedEvent) return Promise.resolve()
+    const existing = deliveryInFlight.get(match.matchId)
+    if (existing) return existing
+    const attempt = (async () => {
+      try {
+        const res = await fetch(`${config.platformUrl!.replace(/\/$/, '')}/v1/games/${GOMOKU_SLUG}/events`, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${config.secret}`,
+            'content-type': 'application/json',
+            'Dsh-Gaming-Protocol': PROTOCOL_VERSION,
+          },
+          body: JSON.stringify(match.endedEvent),
+        })
+        if (res.status === 200) {
+          await persistence.markDelivered(match.matchId)
+          match.endedPosted = true
+          return
+        }
+        console.error(`gomoku postEvent match_ended ${match.matchId} failed ${res.status} ${await res.text()}`)
+      } catch (err) {
+        console.error(`gomoku postEvent match_ended ${match.matchId}`, err)
+      }
+    })().finally(() => {
+      deliveryInFlight.delete(match.matchId)
+    })
+    deliveryInFlight.set(match.matchId, attempt)
+    return attempt
+  }
+
+  async function retryPendingEvents(): Promise<void> {
+    await Promise.all([...matches.values()]
+      .filter((match) => match.status === 'ended' && !match.endedPosted)
+      .map((match) => deliverEndedEvent(match)))
   }
 
   async function flushEvents(match: MatchRecord) {
     if (match.status === 'playing' || match.status === 'ended') {
-      await postEvent(match, 'match_started')
+      await postStartedEvent(match)
     }
     if (match.status === 'ended') {
-      await postEvent(match, 'match_ended')
+      await deliverEndedEvent(match)
     }
   }
 
-  async function maybeEnd(match: MatchRecord) {
-    if (match.status !== 'ended' || !match.outcome) return
-    await postEvent(match, 'match_ended')
+  function finalRecord(
+    match: MatchRecord,
+    engine: EngineState,
+    outcome: MatchOutcome,
+    status: 'completed' | 'abandoned' | 'timeout',
+    eventsBySeat: Map<Seat, GomokuPlyEvent[]>,
+    departureIds: Set<string>,
+  ): PersistedEndedMatch {
+    const spectator: FinalSpectatorView = {
+      matchId: match.matchId,
+      status: 'ended',
+      spectatorUrl: match.spectatorUrl,
+      observation: observation(engine),
+      ended: outcome,
+      roster: rosterList(match),
+    }
+    const event = signEvent(config.secret, {
+      kind: 'match_ended',
+      matchId: match.matchId,
+      gameId: match.gameId,
+      gameSlug: match.gameSlug,
+      rulesVersion: GOMOKU_RULES_VERSION,
+      spectatorUrl: match.spectatorUrl,
+      seats: seatList(match),
+      occurredAt: new Date().toISOString(),
+      status,
+      plyCount: engine.plyCount,
+      outcome,
+    })
+    return {
+      formatVersion: 1,
+      finalState: {
+        matchId: match.matchId,
+        gameId: match.gameId,
+        gameSlug: match.gameSlug,
+        status: 'ended',
+        spectatorUrl: match.spectatorUrl,
+        engine,
+        outcome,
+        ticketSeats: [...match.ticketSeats].map(([seat, playerId]) => ({ seat, playerId })),
+        roles: [...match.seats].map(([role, playerId]) => ({ role, playerId })),
+        roster: rosterList(match),
+        eventsBySeat: [...eventsBySeat].map(([seat, events]) => ({ seat, events })),
+        departureIds: [...departureIds],
+      },
+      spectator,
+      outbox: { event, delivered: false },
+    }
+  }
+
+  async function finishMatch(
+    match: MatchRecord,
+    engine: EngineState,
+    outcome: MatchOutcome,
+    status: 'completed' | 'abandoned' | 'timeout',
+    options: {
+      eventsBySeat?: Map<Seat, GomokuPlyEvent[]>
+      departureIds?: Set<string>
+    } = {},
+  ): Promise<boolean> {
+    if (match.status === 'ended') return false
+    if (match.ending) {
+      await match.ending
+      return false
+    }
+    const ending = (async () => {
+      const eventsBySeat = options.eventsBySeat ?? match.eventsBySeat
+      const departureIds = options.departureIds ?? match.departureIds
+      const record = finalRecord(match, engine, outcome, status, eventsBySeat, departureIds)
+
+      // This atomic rename is the commit point. No platform match_ended is sent before it succeeds.
+      try {
+        await persistence.write(record)
+      } catch (cause) {
+        throw Object.assign(new Error('could not durably persist final match'), {
+          status: 500,
+          code: 'persistence_failed',
+          cause,
+        })
+      }
+
+      match.engine = engine
+      match.status = 'ended'
+      match.outcome = outcome
+      match.eventsBySeat = eventsBySeat
+      match.departureIds = departureIds
+      match.finalSpectator = record.spectator
+      match.endedEvent = record.outbox.event
+      match.endedPosted = false
+      match.lastError = undefined
+      wake(match)
+      await deliverEndedEvent(match)
+      return true
+    })()
+    match.ending = ending
+    try {
+      return await ending
+    } finally {
+      if (match.ending === ending) match.ending = undefined
+    }
+  }
+
+  function departureMethod(reason: string): string {
+    const methods: Record<string, string> = {
+      leave: 'Opponent won after player left the game',
+      room_leave: 'Opponent won after player left the room',
+      logout: 'Opponent won after player logged out',
+      presence_timeout: 'Opponent won by connection-timeout forfeit',
+      idle_timeout: 'Opponent won by inactivity forfeit',
+      session_replaced: 'Opponent won after player session replacement',
+      agent_unresponsive: 'Opponent won by unresponsive-player forfeit',
+    }
+    return methods[reason] ?? 'Opponent won by player-departure forfeit'
+  }
+
+  function departureStatus(reason: string): 'abandoned' | 'timeout' {
+    return ['presence_timeout', 'idle_timeout', 'agent_unresponsive'].includes(reason) ? 'timeout' : 'abandoned'
   }
 
   async function applyDeparture(
@@ -264,25 +453,38 @@ export function createGomokuApp(config: GomokuConfig) {
     if (!viewSeatOf(match, playerId)) {
       throw Object.assign(new Error('player is not seated'), { status: 404, code: 'not_seated' })
     }
-    if (departureId) match.departureIds.add(departureId)
     if (match.status === 'ended') return { resolution: 'already_resolved' }
 
     const color = seatOf(match, playerId)
     const other: Seat | undefined = color === 'black' ? 'white' : color === 'white' ? 'black' : undefined
     const remainingPlayerId = other ? match.seats.get(other) : undefined
-    match.status = 'ended'
-    match.outcome = remainingPlayerId && other
+    const departureIds = new Set(match.departureIds)
+    if (departureId) departureIds.add(departureId)
+    const outcome: MatchOutcome = remainingPlayerId && other
       ? {
           kind: 'winner',
           winnerSeat: other,
           winnerPlayerId: remainingPlayerId,
           reason,
+          method: departureMethod(reason),
           standings: finishStandings(match, 'winner', other),
+          details: [
+            { label: 'Forfeit reason', value: reason },
+            ...(color ? [{ label: 'Departed role', value: color }] : []),
+            { label: 'Moves played', value: match.engine.plyCount },
+          ],
         }
-      : { kind: 'cancelled', reason }
-    match.engine.toMove = null
-    wake(match)
-    await maybeEnd(match)
+      : {
+          kind: 'cancelled',
+          reason,
+          method: 'Match cancelled after player departure',
+          details: [
+            { label: 'Cancellation reason', value: reason },
+            { label: 'Moves played', value: match.engine.plyCount },
+          ],
+        }
+    const engine = { ...match.engine, toMove: null }
+    await finishMatch(match, engine, outcome, departureStatus(reason), { departureIds })
     return { resolution: 'ended' }
   }
 
@@ -309,6 +511,46 @@ export function createGomokuApp(config: GomokuConfig) {
       const won = role === winnerSeat
       return { seat: hall, playerId, role, rank: won ? 1 : 2, score: won ? 1 : 0 }
     })
+  }
+
+  function naturalWinOutcome(match: MatchRecord, engine: EngineState): MatchOutcome {
+    const winnerSeat = engine.winner
+    const lastMove = engine.lastMove
+    if (!winnerSeat || !lastMove) throw new Error('terminal gomoku state is missing its winning move')
+    const winnerPlayerId = match.seats.get(winnerSeat)
+    if (!winnerPlayerId) throw new Error('terminal gomoku state is missing its winning player')
+    const lines = winningLinesAt(engine.board, lastMove.x, lastMove.y, colorOf(winnerSeat))
+    if (lines.length === 0) throw new Error('terminal gomoku state is missing its winning line')
+    const directionNames: Record<(typeof lines)[number]['direction'], string> = {
+      horizontal: 'horizontal',
+      vertical: 'vertical',
+      diagonal_down: 'diagonal down',
+      diagonal_up: 'diagonal up',
+    }
+    return {
+      kind: 'winner',
+      winnerSeat,
+      winnerPlayerId,
+      method: 'Five in a row',
+      standings: finishStandings(match, 'winner', winnerSeat),
+      details: [
+        { label: 'Winning direction', value: lines.map((line) => directionNames[line.direction]).join(', ') },
+        { label: 'Longest line', value: Math.max(...lines.map((line) => line.length)), unit: 'stones' },
+        { label: 'Final move', value: `${lastMove.x},${lastMove.y}` },
+      ],
+    }
+  }
+
+  function drawOutcome(match: MatchRecord, engine: EngineState): MatchOutcome {
+    return {
+      kind: 'draw',
+      method: 'Board filled without five in a row',
+      standings: finishStandings(match, 'draw'),
+      details: [
+        { label: 'Board size', value: '15×15' },
+        { label: 'Moves played', value: engine.plyCount },
+      ],
+    }
   }
 
   function viewSeatOf(match: MatchRecord, playerId: string): string | undefined {
@@ -346,6 +588,7 @@ export function createGomokuApp(config: GomokuConfig) {
       matchId: body.matchId,
       gameId: body.gameId,
       gameSlug: body.gameSlug,
+      spectatorUrl: specUrl(body.matchId),
       engine: createEngine(),
       ticketSeats: new Map(body.seats.map((row) => [row.seat, row.playerId])),
       seats: new Map(),
@@ -364,7 +607,7 @@ export function createGomokuApp(config: GomokuConfig) {
     match.status = 'playing'
     matches.set(match.matchId, match)
     wake(match)
-    await postEvent(match, 'match_started')
+    await postStartedEvent(match)
     return match
   }
 
@@ -372,6 +615,17 @@ export function createGomokuApp(config: GomokuConfig) {
     const token = bearer(c.req.header('authorization'))
     if (!token) throw Object.assign(new Error('unauthorized'), { status: 401, code: 'unauthorized' })
     return verifyTicket(config.secret, token)
+  }
+
+  const recovery = Promise.resolve().then(() => retryPendingEvents())
+  const retryIntervalMs = config.eventRetryIntervalMs ?? 5_000
+  const retryTimer = config.platformUrl && retryIntervalMs > 0
+    ? setInterval(() => void retryPendingEvents(), retryIntervalMs)
+    : undefined
+  retryTimer?.unref()
+
+  function close(): void {
+    if (retryTimer) clearInterval(retryTimer)
   }
 
   const app = new Hono()
@@ -422,7 +676,7 @@ export function createGomokuApp(config: GomokuConfig) {
       }
       return c.json({
         matchId: existing.matchId,
-        spectatorUrl: specUrl(existing.matchId),
+        spectatorUrl: existing.spectatorUrl,
         seats: seatList(existing),
         duplicate: true,
       })
@@ -436,7 +690,7 @@ export function createGomokuApp(config: GomokuConfig) {
     })
     return c.json({
       matchId: match.matchId,
-      spectatorUrl: specUrl(match.matchId),
+      spectatorUrl: match.spectatorUrl,
       seats: seatList(match),
     })
   })
@@ -493,7 +747,7 @@ export function createGomokuApp(config: GomokuConfig) {
       seat: slot,
       role,
       rulesVersion: GOMOKU_RULES_VERSION,
-      spectatorUrl: specUrl(match.matchId),
+      spectatorUrl: match.spectatorUrl,
       gameBaseUrl: config.publicBaseUrl.replace(/\/$/, ''),
     })
   })
@@ -597,37 +851,37 @@ export function createGomokuApp(config: GomokuConfig) {
       if (action.type !== 'place') {
         return error(400, 'illegal_action', 'expected { type: "place", x, y }', {
           legalActions: legalPlaces(match.engine),
-          spectatorUrl: specUrl(match.matchId),
+          spectatorUrl: match.spectatorUrl,
         })
       }
       try {
         const prev = match.engine
-        match.engine = place(match.engine, seat, action.x as number, action.y as number)
-        match.lastError = undefined
-        match.eventsBySeat.set(seat, plyThreatEvents(prev.board, match.engine.board, seat, match.engine.plyCount))
+        const nextEngine = place(match.engine, seat, action.x as number, action.y as number)
+        const nextEventsBySeat = new Map(match.eventsBySeat)
+        nextEventsBySeat.set(seat, plyThreatEvents(prev.board, nextEngine.board, seat, nextEngine.plyCount))
+        if (nextEngine.winner) {
+          await finishMatch(match, nextEngine, naturalWinOutcome(match, nextEngine), 'completed', {
+            eventsBySeat: nextEventsBySeat,
+          })
+        } else if (nextEngine.draw) {
+          await finishMatch(match, nextEngine, drawOutcome(match, nextEngine), 'completed', {
+            eventsBySeat: nextEventsBySeat,
+          })
+        } else {
+          match.engine = nextEngine
+          match.eventsBySeat = nextEventsBySeat
+          match.lastError = undefined
+        }
       } catch (err) {
+        if ((err as { status?: number }).status === 500) throw err
         const code = err instanceof Error ? err.message : 'illegal_action'
         match.lastError = { code, message: code }
         return error(400, code, code, {
           legalActions: legalPlaces(match.engine),
-          spectatorUrl: specUrl(match.matchId),
+          spectatorUrl: match.spectatorUrl,
         })
       }
-      if (match.engine.winner) {
-        match.status = 'ended'
-        const winnerPlayerId = match.seats.get(match.engine.winner)
-        match.outcome = {
-          kind: 'winner',
-          winnerSeat: match.engine.winner,
-          winnerPlayerId,
-          standings: finishStandings(match, 'winner', match.engine.winner),
-        }
-      } else if (match.engine.draw) {
-        match.status = 'ended'
-        match.outcome = { kind: 'draw', standings: finishStandings(match, 'draw') }
-      }
       wake(match)
-      await maybeEnd(match)
       return c.json(viewFor(match, viewSeatOf(match, claims.playerId)!))
     } catch (err) {
       const status = (err as { status?: number }).status ?? 401
@@ -664,10 +918,11 @@ export function createGomokuApp(config: GomokuConfig) {
     }
     const match = matches.get(matchId)
     if (!match) return error(404, 'no_match', 'unknown match')
+    if (match.status === 'ended' && match.finalSpectator) return c.json(match.finalSpectator)
     const body: SpectatorView & { roster?: RosterEntry[] } = {
       matchId: match.matchId,
       status: match.status,
-      spectatorUrl: specUrl(match.matchId),
+      spectatorUrl: match.spectatorUrl,
       observation: observation(match.engine),
       ended: match.outcome,
       roster: rosterList(match),
@@ -677,13 +932,19 @@ export function createGomokuApp(config: GomokuConfig) {
 
   app.get('/spectate/:matchId', (c) => {
     const matchId = c.req.param('matchId')
+    const match = matches.get(matchId)
     const embed = c.req.query('embed') === '1'
     c.header('Content-Type', 'text/html; charset=utf-8')
     c.header('Content-Security-Policy', "frame-ancestors *")
-    return c.body(renderSpectatorHtml(matchId, specUrl(matchId), config.publicBaseUrl.replace(/\/$/, ''), { embed }))
+    return c.body(renderSpectatorHtml(
+      matchId,
+      match?.spectatorUrl ?? specUrl(matchId),
+      config.publicBaseUrl.replace(/\/$/, ''),
+      { embed },
+    ))
   })
 
-  return { app, manifest, matches }
+  return { app, manifest, matches, persistence, recovery, retryPendingEvents, close }
 }
 
 /**

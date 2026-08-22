@@ -58,15 +58,33 @@ function countDir(board: Cell[][], x: number, y: number, color: Cell, dx: number
   return n
 }
 
+export type WinningDirection = 'horizontal' | 'vertical' | 'diagonal_down' | 'diagonal_up'
+
+export interface WinningLine {
+  direction: WinningDirection
+  length: number
+}
+
+/** Every winning line completed by the stone at (x, y). A move may complete more than one. */
+export function winningLinesAt(board: Cell[][], x: number, y: number, color: Cell): WinningLine[] {
+  if (!inBounds(x, y) || board[y][x] !== color) return []
+  const dirs: Array<{ direction: WinningDirection; dx: number; dy: number }> = [
+    { direction: 'horizontal', dx: 1, dy: 0 },
+    { direction: 'vertical', dx: 0, dy: 1 },
+    { direction: 'diagonal_down', dx: 1, dy: 1 },
+    { direction: 'diagonal_up', dx: 1, dy: -1 },
+  ]
+  const lines: WinningLine[] = []
+  for (const { direction, dx, dy } of dirs) {
+    const length = 1 + countDir(board, x, y, color, dx, dy) + countDir(board, x, y, color, -dx, -dy)
+    if (length >= WIN_LENGTH) lines.push({ direction, length })
+  }
+  return lines
+}
+
 /** True if the stone at (x, y) belongs to an unbroken line of WIN_LENGTH or more. */
 export function winsAt(board: Cell[][], x: number, y: number, color: Cell): boolean {
-  if (!inBounds(x, y) || board[y][x] !== color) return false
-  const dirs: Array<[number, number]> = [[1, 0], [0, 1], [1, 1], [1, -1]]
-  for (const [dx, dy] of dirs) {
-    const n = 1 + countDir(board, x, y, color, dx, dy) + countDir(board, x, y, color, -dx, -dy)
-    if (n >= WIN_LENGTH) return true
-  }
-  return false
+  return winningLinesAt(board, x, y, color).length > 0
 }
 
 export function place(state: EngineState, seat: Seat, x: number, y: number): EngineState {

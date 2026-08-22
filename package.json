@@ -9,6 +9,8 @@
     "dev": "tsx src/main.ts",
     "start": "tsx src/main.ts",
     "test": "tsx --test src/engine.test.ts src/threats.test.ts src/server.test.ts",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
     "conformance": "tsx src/conformance.ts"
   },
   "dependencies": {

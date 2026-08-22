@@ -12,6 +12,7 @@ const config: GomokuConfig = {
   secret: process.env.GAME_SECRET ?? DEFAULT_GAME_SECRET,
   publicBaseUrl: process.env.PUBLIC_BASE_URL ?? `http://127.0.0.1:${DEFAULT_PORT}`,
   platformUrl: process.env.PLATFORM_URL,
+  dataDir: process.env.DATA_DIR,
 }
 
 const port = Number(process.env.PORT ?? DEFAULT_PORT)

@@ -188,14 +188,28 @@ for (const [who, x, y] of script) {
 }
 
 const end = await json('/v1/view', { headers: { authorization: `Bearer ${blackTok}` } })
-const view = end.body as { status: string; ended?: { kind: string; winnerSeat?: string }; spectatorUrl: string }
+const view = end.body as {
+  status: string
+  ended?: {
+    kind: string
+    winnerSeat?: string
+    winnerPlayerId?: string
+    method?: string
+    details?: Array<{ label?: string; value?: unknown }>
+  }
+  spectatorUrl: string
+}
 expect(view.status === 'ended', `expected ended, got ${JSON.stringify(end.body)}`)
 expect(view.ended?.winnerSeat === 'black', 'black should win')
+expect(typeof view.ended?.winnerPlayerId === 'string' && view.ended.winnerPlayerId.length > 0, 'winner player id')
+expect(view.ended?.method === 'Five in a row', 'winner method')
+expect(view.ended?.details?.some((detail) => detail.label === 'Winning direction' && detail.value === 'horizontal'), 'winner details')
 expect(view.spectatorUrl === spectatorUrl, 'view still carries spectatorUrl')
 
 const spec = await json(`/v1/spectate/${matchId}`)
 expect(spec.status === 200, 'json spectate')
 expect((spec.body as { status: string }).status === 'ended', 'spectator sees ended')
+expect(JSON.stringify((spec.body as { ended?: unknown }).ended) === JSON.stringify(view.ended), 'spectator preserves complete outcome')
 
 console.log('PASS dsh-gomoku conformance')
 console.log(`spectatorUrl ${spectatorUrl}`)

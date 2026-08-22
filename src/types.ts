@@ -4,6 +4,7 @@ export type Seat = 'black' | 'white'
 export type Cell = 0 | 1 | 2
 
 export interface GomokuObservation {
+  [key: string]: unknown
   kind: 'gomoku'
   rulesVersion: string
   size: number

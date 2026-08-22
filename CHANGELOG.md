@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Persist complete terminal outcomes (`method`, game-specific `details`, stable spectator data, `plyCount`, and status) before posting `match_ended`; recover ended matches and retry an atomic file-backed outbox after restart.
 - Manifest `scoring.kind` is `wld`. Completed matches include `ended.standings` (1 / 0, or 0.5 on a draw).
 - Protocol 0.3: platform-delivered departures share the ticket leave forfeit path and are idempotent. The unused manifest turn timeout was removed; no action clock is advertised.
 

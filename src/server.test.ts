@@ -1,11 +1,34 @@
 import assert from 'node:assert/strict'
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
-import { DEFAULT_TICKET_TTL_SECONDS, signTicket } from 'dsh-gaming-protocol'
-import { createGomokuApp, lastFiveFromCard } from './server.ts'
-import { GOMOKU_RULES_VERSION, GOMOKU_SLUG } from './version.ts'
+import { assertMatchEvent, DEFAULT_TICKET_TTL_SECONDS, signTicket, verifyEvent, type GamePlayerCard } from 'dsh-gaming-protocol'
+import { emptyBoard, type EngineState } from './engine.ts'
+import type { PersistedEndedMatch } from './persistence.ts'
+import { createGomokuApp as createServer, lastFiveFromCard, type GomokuConfig } from './server.ts'
+import { BOARD_SIZE, GOMOKU_RULES_VERSION, GOMOKU_SLUG } from './version.ts'
 
 const secret = 'test-gomoku-secret'
 const publicBaseUrl = 'http://127.0.0.1:8792'
+const testDataRoot = mkdtempSync(join(tmpdir(), 'dsh-gomoku-tests-'))
+let testAppId = 0
+
+function createGomokuApp(config: GomokuConfig) {
+  return createServer({
+    ...config,
+    dataDir: config.dataDir ?? join(testDataRoot, String(++testAppId)),
+    eventRetryIntervalMs: config.eventRetryIntervalMs ?? 0,
+  })
+}
+
+test.after(() => rmSync(testDataRoot, { recursive: true, force: true }))
+
+function persistedRecord(dataDir: string): PersistedEndedMatch {
+  const files = readdirSync(join(dataDir, 'ended')).filter((name) => name.endsWith('.json'))
+  assert.equal(files.length, 1)
+  return JSON.parse(readFileSync(join(dataDir, 'ended', files[0]), 'utf8')) as PersistedEndedMatch
+}
 
 function ticket(seat: string, matchId: string, playerId: string) {
   return signTicket(secret, {
@@ -89,6 +112,32 @@ async function ready(app: ReturnType<typeof createGomokuApp>['app'], tok: string
     headers: auth(tok),
     body: JSON.stringify({ ready: flag }),
   })
+}
+
+async function finishBlackWin(app: ReturnType<typeof createGomokuApp>['app'], matchId: string) {
+  const black = ticket('1', matchId, 'pl_b')
+  const white = ticket('2', matchId, 'pl_w')
+  assert.equal((await startMatch(app, matchId)).status, 200)
+  const moves = [
+    [black, 7, 7],
+    [white, 0, 0],
+    [black, 8, 7],
+    [white, 1, 0],
+    [black, 9, 7],
+    [white, 2, 0],
+    [black, 10, 7],
+    [white, 3, 0],
+    [black, 11, 7],
+  ] as const
+  for (const [tok, x, y] of moves) {
+    const result = await json(app, '/v1/act', {
+      method: 'POST',
+      headers: auth(tok),
+      body: JSON.stringify({ type: 'place', x, y }),
+    })
+    assert.equal(result.status, 200, JSON.stringify(result.body))
+  }
+  return { black, white }
 }
 
 test('how-to-play is public in-match docs plus actSchema', async () => {
@@ -252,6 +301,275 @@ test('session join returns spectatorUrl; occupy is illegal; black wins', async (
   assert.equal('wins' in ((spec.body as { observation: Record<string, unknown> }).observation), false)
 })
 
+test('winner terminal event is complete and final state exists before platform delivery', async () => {
+  const dataDir = join(testDataRoot, 'terminal-order')
+  const prev = globalThis.fetch
+  let terminalEvent: PersistedEndedMatch['outbox']['event'] | undefined
+  let persistedBeforePost = false
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const href = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+    if (href.includes('/players/')) return new Response('', { status: 404 })
+    if (href.endsWith('/events')) {
+      const event = JSON.parse(String(init?.body)) as PersistedEndedMatch['outbox']['event']
+      if (event.kind === 'match_ended') {
+        const record = persistedRecord(dataDir)
+        persistedBeforePost = true
+        assert.equal(record.finalState.status, 'ended')
+        assert.equal(record.spectator.status, 'ended')
+        assert.equal(record.outbox.delivered, false)
+        assert.deepEqual(record.outbox.event, event)
+        terminalEvent = event
+      }
+      return Response.json({ ok: true })
+    }
+    return new Response('', { status: 404 })
+  }) as typeof fetch
+  const server = createServer({
+    secret,
+    publicBaseUrl,
+    platformUrl: 'http://platform.test',
+    random: keepFirstBlack,
+    dataDir,
+    eventRetryIntervalMs: 0,
+  })
+  try {
+    await server.recovery
+    await finishBlackWin(server.app, 'mt_terminal_order')
+    assert.equal(persistedBeforePost, true)
+    assert.ok(terminalEvent)
+    const event = verifyEvent(secret, terminalEvent!)
+    assertMatchEvent(event, { requireCompleteOutcome: true })
+    assert.equal(event.kind, 'match_ended')
+    assert.equal(event.status, 'completed')
+    assert.equal(event.plyCount, 9)
+    assert.match(event.occurredAt, /Z$/)
+    assert.ok(Number.isFinite(Date.parse(event.occurredAt)))
+    assert.equal(event.spectatorUrl, `${publicBaseUrl}/spectate/mt_terminal_order`)
+    assert.equal(event.outcome?.kind, 'winner')
+    assert.equal(event.outcome?.method, 'Five in a row')
+    assert.equal(event.outcome?.winnerSeat, 'black')
+    assert.equal(event.outcome?.winnerPlayerId, 'pl_b')
+    assert.deepEqual(event.outcome?.details, [
+      { label: 'Winning direction', value: 'horizontal' },
+      { label: 'Longest line', value: 5, unit: 'stones' },
+      { label: 'Final move', value: '11,7' },
+    ])
+    assert.equal(event.seats.length, 2)
+    assert.deepEqual(event.seats.map((row) => row.role).sort(), ['black', 'white'])
+    assert.equal(event.outcome?.standings?.length, 2)
+    assert.ok(event.outcome?.standings?.every((row) => Number.isInteger(row.rank) && Number.isFinite(row.score)))
+    assert.equal(JSON.stringify(event).includes('username'), false)
+    assert.equal(persistedRecord(dataDir).outbox.delivered, true)
+  } finally {
+    server.close()
+    globalThis.fetch = prev
+  }
+})
+
+test('full-board draw has a complete method, details, and standings', async () => {
+  const dataDir = join(testDataRoot, 'terminal-draw')
+  const server = createServer({
+    secret,
+    publicBaseUrl,
+    random: keepFirstBlack,
+    dataDir,
+    eventRetryIntervalMs: 0,
+  })
+  const matchId = 'mt_terminal_draw'
+  try {
+    assert.equal((await startMatch(server.app, matchId)).status, 200)
+    const board = emptyBoard()
+    for (let y = 0; y < BOARD_SIZE; y++) {
+      for (let x = 0; x < BOARD_SIZE; x++) {
+        if (x !== 0 || y !== 0) board[y][x] = 1
+      }
+    }
+    const engine: EngineState = {
+      board,
+      toMove: 'white',
+      lastMove: { x: 14, y: 14, seat: 'black' },
+      winner: null,
+      draw: false,
+      plyCount: BOARD_SIZE * BOARD_SIZE - 1,
+    }
+    const match = server.matches.get(matchId) as unknown as { engine: EngineState }
+    match.engine = engine
+    const result = await json(server.app, '/v1/act', {
+      method: 'POST',
+      headers: auth(ticket('2', matchId, 'pl_w')),
+      body: JSON.stringify({ type: 'place', x: 0, y: 0 }),
+    })
+    assert.equal(result.status, 200, JSON.stringify(result.body))
+    const event = verifyEvent(secret, persistedRecord(dataDir).outbox.event)
+    assertMatchEvent(event, { requireCompleteOutcome: true })
+    assert.equal(event.plyCount, BOARD_SIZE * BOARD_SIZE)
+    assert.equal(event.outcome?.kind, 'draw')
+    assert.equal(event.outcome?.method, 'Board filled without five in a row')
+    assert.deepEqual(event.outcome?.details, [
+      { label: 'Board size', value: '15×15' },
+      { label: 'Moves played', value: BOARD_SIZE * BOARD_SIZE },
+    ])
+    assert.deepEqual(event.outcome?.standings?.map((row) => ({ rank: row.rank, score: row.score })), [
+      { rank: 1, score: 0.5 },
+      { rank: 1, score: 0.5 },
+    ])
+  } finally {
+    server.close()
+  }
+})
+
+test('failed match_ended survives restart, retries identically, and stops after platform 200', async () => {
+  const dataDir = join(testDataRoot, 'terminal-retry')
+  const prev = globalThis.fetch
+  let acceptTerminal = false
+  const terminalPosts: PersistedEndedMatch['outbox']['event'][] = []
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const href = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+    if (href.includes('/players/')) return new Response('', { status: 404 })
+    if (href.endsWith('/events')) {
+      const event = JSON.parse(String(init?.body)) as PersistedEndedMatch['outbox']['event']
+      if (event.kind === 'match_ended') {
+        terminalPosts.push(event)
+        return acceptTerminal ? Response.json({ ok: true }) : new Response('temporary', { status: 503 })
+      }
+      return Response.json({ ok: true })
+    }
+    return new Response('', { status: 404 })
+  }) as typeof fetch
+  const first = createServer({
+    secret,
+    publicBaseUrl,
+    platformUrl: 'http://platform.test',
+    random: keepFirstBlack,
+    dataDir,
+    eventRetryIntervalMs: 0,
+  })
+  try {
+    await first.recovery
+    await finishBlackWin(first.app, 'mt_terminal_retry')
+    const pending = persistedRecord(dataDir)
+    assert.equal(pending.outbox.delivered, false)
+    assert.equal(terminalPosts.length, 1)
+    assert.deepEqual(terminalPosts[0], pending.outbox.event)
+    first.close()
+
+    acceptTerminal = true
+    const second = createServer({
+      secret,
+      publicBaseUrl,
+      platformUrl: 'http://platform.test',
+      dataDir,
+      eventRetryIntervalMs: 0,
+    })
+    await second.recovery
+    assert.equal(terminalPosts.length, 2)
+    assert.deepEqual(terminalPosts[1], terminalPosts[0])
+    assert.equal(persistedRecord(dataDir).outbox.delivered, true)
+    second.close()
+
+    const postsAfterDelivery = terminalPosts.length
+    const third = createServer({
+      secret,
+      publicBaseUrl,
+      platformUrl: 'http://platform.test',
+      dataDir,
+      eventRetryIntervalMs: 0,
+    })
+    await third.recovery
+    assert.equal(terminalPosts.length, postsAfterDelivery)
+    third.close()
+  } finally {
+    first.close()
+    globalThis.fetch = prev
+  }
+})
+
+test('restart preserves final spectator surfaces and ended matches reject further mutation', async () => {
+  const dataDir = join(testDataRoot, 'terminal-spectator')
+  const matchId = 'mt_terminal_spectator'
+  const first = createServer({
+    secret,
+    publicBaseUrl,
+    random: keepFirstBlack,
+    dataDir,
+    eventRetryIntervalMs: 0,
+  })
+  const { black } = await finishBlackWin(first.app, matchId)
+  const before = await json(first.app, `/v1/spectate/${matchId}`)
+  const recordBefore = persistedRecord(dataDir)
+  assert.equal((await first.app.request(`/spectate/${matchId}`)).status, 200)
+  assert.equal((await first.app.request(`/spectate/${matchId}?embed=1`)).status, 200)
+  first.close()
+
+  const restartedBaseUrl = 'http://127.0.0.1:9876'
+  const second = createServer({
+    secret,
+    publicBaseUrl: restartedBaseUrl,
+    dataDir,
+    eventRetryIntervalMs: 0,
+  })
+  try {
+    await second.recovery
+    const after = await json(second.app, `/v1/spectate/${matchId}`)
+    assert.equal(after.status, 200)
+    assert.deepEqual(after.body, before.body)
+    const afterBody = after.body as {
+      matchId: string
+      status: string
+      spectatorUrl: string
+      observation: unknown
+      ended: unknown
+    }
+    assert.equal(afterBody.matchId, matchId)
+    assert.equal(afterBody.status, 'ended')
+    assert.equal(afterBody.spectatorUrl, `${publicBaseUrl}/spectate/${matchId}`)
+    assert.ok(afterBody.observation)
+    assert.ok(afterBody.ended)
+
+    const standalone = await second.app.request(`/spectate/${matchId}`)
+    const embed = await second.app.request(`/spectate/${matchId}?embed=1`)
+    assert.equal(standalone.status, 200)
+    assert.equal(embed.status, 200)
+    const standaloneHtml = await standalone.text()
+    const embedHtml = await embed.text()
+    assert.equal(/<form[\s>]/i.test(standaloneHtml), false)
+    assert.equal(/<form[\s>]/i.test(embedHtml), false)
+    assert.ok(embedHtml.includes('dsh-watch-aspect-ratio'))
+    assert.ok(standaloneHtml.includes(`${publicBaseUrl}/spectate/${matchId}`))
+
+    const duplicateStart = await startMatch(second.app, matchId)
+    assert.equal(duplicateStart.status, 200)
+    assert.equal((duplicateStart.body as { duplicate?: boolean }).duplicate, true)
+    assert.equal(
+      (duplicateStart.body as { spectatorUrl: string }).spectatorUrl,
+      `${publicBaseUrl}/spectate/${matchId}`,
+    )
+
+    const oldSession = await json(second.app, '/v1/session', {
+      method: 'POST',
+      body: JSON.stringify({ ticket: black }),
+    })
+    assert.equal(oldSession.status, 409)
+    const oldAction = await json(second.app, '/v1/act', {
+      method: 'POST',
+      headers: auth(black),
+      body: JSON.stringify({ type: 'place', x: 12, y: 7 }),
+    })
+    assert.equal(oldAction.status, 409)
+    const repeatedEnd = await json(second.app, `/v1/platform/matches/${matchId}/departures`, {
+      method: 'POST',
+      headers: auth(secret),
+      body: JSON.stringify({ departureId: 'dp_after_end', playerId: 'pl_b', reason: 'logout' }),
+    })
+    assert.equal(repeatedEnd.status, 200)
+    assert.deepEqual(repeatedEnd.body, { ok: true, resolution: 'already_resolved' })
+    assert.deepEqual((await json(second.app, `/v1/spectate/${matchId}`)).body, before.body)
+    assert.deepEqual(persistedRecord(dataDir), recordBefore)
+  } finally {
+    second.close()
+  }
+})
+
 test('wrong-game ticket and seat collision', async () => {
   const { app } = createGomokuApp({ secret, publicBaseUrl, random: () => 0.9 })
   const other = signTicket(secret, {
@@ -290,12 +608,28 @@ test('leave forfeits to the remaining player', async () => {
   await json(app, '/v1/session', { method: 'POST', body: JSON.stringify({ ticket: white }) })
   const left = await json(app, '/v1/leave', { method: 'POST', headers: auth(black), body: '{}' })
   assert.equal(left.status, 200)
-  const body = left.body as { status: string; ended?: { kind?: string; winnerSeat?: string; winnerPlayerId?: string; reason?: string } }
+  const body = left.body as {
+    status: string
+    ended?: {
+      kind?: string
+      winnerSeat?: string
+      winnerPlayerId?: string
+      reason?: string
+      method?: string
+      details?: Array<{ label: string; value: string | number }>
+    }
+  }
   assert.equal(body.status, 'ended')
   assert.equal(body.ended?.kind, 'winner')
   assert.equal(body.ended?.winnerSeat, 'white')
   assert.equal(body.ended?.winnerPlayerId, 'pl_w')
   assert.equal(body.ended?.reason, 'leave')
+  assert.equal(body.ended?.method, 'Opponent won after player left the game')
+  assert.deepEqual(body.ended?.details, [
+    { label: 'Forfeit reason', value: 'leave' },
+    { label: 'Departed role', value: 'black' },
+    { label: 'Moves played', value: 0 },
+  ])
 
   const remaining = await json(app, '/v1/view', { headers: auth(white) })
   const remainingBody = remaining.body as { ended?: { kind?: string; winnerSeat?: string } }
@@ -304,7 +638,8 @@ test('leave forfeits to the remaining player', async () => {
 })
 
 test('platform departure uses the same forfeit policy and is idempotent', async () => {
-  const { app } = createGomokuApp({ secret, publicBaseUrl, random: keepFirstBlack })
+  const dataDir = join(testDataRoot, 'platform-departure')
+  const { app } = createGomokuApp({ secret, publicBaseUrl, random: keepFirstBlack, dataDir })
   const matchId = 'mt_platform_departure'
   assert.equal((await startMatch(app, matchId)).status, 200)
   const path = `/v1/platform/matches/${matchId}/departures`
@@ -322,12 +657,59 @@ test('platform departure uses the same forfeit policy and is idempotent', async 
   assert.equal(outcome?.kind, 'winner')
   assert.equal(outcome?.winnerPlayerId, 'pl_w')
   assert.equal(outcome?.reason, 'logout')
+  const event = verifyEvent(secret, persistedRecord(dataDir).outbox.event)
+  assert.equal(event.status, 'abandoned')
+  assert.equal(event.outcome?.method, 'Opponent won after player logged out')
   const duplicate = await json(app, path, {
     method: 'POST',
     headers: auth(secret),
     body: JSON.stringify(request),
   })
   assert.deepEqual(duplicate.body, { ok: true, duplicate: true, resolution: 'already_resolved' })
+})
+
+test('concurrent duplicate ending requests commit one stable terminal record', async () => {
+  const dataDir = join(testDataRoot, 'concurrent-ending')
+  const { app } = createGomokuApp({ secret, publicBaseUrl, random: keepFirstBlack, dataDir })
+  const matchId = 'mt_concurrent_ending'
+  assert.equal((await startMatch(app, matchId)).status, 200)
+  const path = `/v1/platform/matches/${matchId}/departures`
+  const request = {
+    method: 'POST',
+    headers: auth(secret),
+    body: JSON.stringify({ departureId: 'dp_concurrent', playerId: 'pl_b', reason: 'logout' }),
+  }
+  const [first, second] = await Promise.all([json(app, path, request), json(app, path, request)])
+  assert.equal(first.status, 200)
+  assert.equal(second.status, 200)
+  const committed = persistedRecord(dataDir)
+  assert.equal(committed.finalState.outcome.winnerPlayerId, 'pl_w')
+  assert.equal(committed.finalState.outcome.method, 'Opponent won after player logged out')
+
+  const duplicate = await json(app, path, request)
+  assert.deepEqual(duplicate.body, { ok: true, duplicate: true, resolution: 'already_resolved' })
+  assert.deepEqual(persistedRecord(dataDir), committed)
+})
+
+test('presence timeout records a timeout forfeit method and details', async () => {
+  const dataDir = join(testDataRoot, 'presence-timeout')
+  const { app } = createGomokuApp({ secret, publicBaseUrl, random: keepFirstBlack, dataDir })
+  const matchId = 'mt_presence_timeout'
+  assert.equal((await startMatch(app, matchId)).status, 200)
+  const departed = await json(app, `/v1/platform/matches/${matchId}/departures`, {
+    method: 'POST',
+    headers: auth(secret),
+    body: JSON.stringify({ departureId: 'dp_timeout', playerId: 'pl_b', reason: 'presence_timeout' }),
+  })
+  assert.equal(departed.status, 200)
+  const event = verifyEvent(secret, persistedRecord(dataDir).outbox.event)
+  assert.equal(event.status, 'timeout')
+  assert.equal(event.outcome?.method, 'Opponent won by connection-timeout forfeit')
+  assert.deepEqual(event.outcome?.details, [
+    { label: 'Forfeit reason', value: 'presence_timeout' },
+    { label: 'Departed role', value: 'black' },
+    { label: 'Moves played', value: 0 },
+  ])
 })
 
 test('session without platform-start does not create a match', async () => {
@@ -338,12 +720,8 @@ test('session without platform-start does not create a match', async () => {
 })
 
 test('lastFiveFromCard skips the live match and caps at five completed results', () => {
-  const card = {
+  const card: Pick<GamePlayerCard, 'playerId' | 'recentMatches'> = {
     playerId: 'pl_b',
-    username: 'ink',
-    wins: 4,
-    losses: 2,
-    draws: 1,
     recentMatches: [
       { matchId: 'live', status: 'playing', outcome: null, plyCount: 2, finishedAt: null, spectatorUrl: 'u', seat: 'black' },
       { matchId: 'm1', status: 'completed', outcome: { kind: 'winner', winnerPlayerId: 'pl_b' }, plyCount: 10, finishedAt: 't', spectatorUrl: 'u', seat: 'black' },
